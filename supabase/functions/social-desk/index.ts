@@ -735,57 +735,90 @@ function withCta(caption: string, cta: string) {
 }
 
 // ── Instagram/Facebook photos (server/api/assets/betina-ig, 1080×1350) ──────
-// Their own set (60, varied outfits, 2026-11-10), picked per post when it goes out.
+// The whole pool: every approved photo series (photoreal set of 2026-11-14 plus
+// the batch of 2026-11-25). The numbers must match the files on betina-server;
+// marketing/ig-pool/build.py builds the folder and prints them.
 const IG_SETS: Record<string, number> = {
-  'news-fussball': 8, 'news-f1': 5, 'news-tennis': 4, 'news-basketball': 4, 'news-kampfsport': 3, 'news-allgemein': 6,
-  'ergebnis-jubel': 4, 'ergebnis-schock': 3, 'ergebnis-knapp': 3, 'ergebnis-enttaeuscht': 2, 'ergebnis-abend': 2, 'ergebnis-neutral': 8, lifestyle: 8,
+  'news-fussball': 15, 'news-f1': 7, 'news-tennis': 9, 'news-basketball': 6, 'news-kampfsport': 7, 'news-allgemein': 23,
+  'ergebnis-jubel': 4, 'ergebnis-schock': 5, 'ergebnis-knapp': 5, 'ergebnis-enttaeuscht': 4, 'ergebnis-abend': 5, lifestyle: 21,
 };
-const ZEITREISE = [1930, 1950, 1960, 1970, 1980, 1990, 2000, 2010]; // zeitreise-<decade>
+/** Time-travel photos per decade: zeitreise-<decade>, zeitreise-<decade>-2, … */
+const ZEITREISE: Record<number, number> = { 1930: 4, 1950: 4, 1960: 4, 1970: 3, 1980: 3, 1990: 3, 2000: 3, 2010: 3 };
 const igSet = (...names: string[]) => names.flatMap((n) => Array.from({ length: IG_SETS[n] ?? 0 }, (_, i) => `${n}-${i + 1}`));
+const igRange = (n: string, from: number, to = IG_SETS[n] ?? 0) => igSet(n).slice(from - 1, to);
+const zeitreise = (d: number) => Array.from({ length: ZEITREISE[d] ?? 0 }, (_, i) => (i ? `zeitreise-${d}-${i + 1}` : `zeitreise-${d}`));
+/** news-allgemein 1–9 are everyday scenes (desk, train, kitchen …), the rest shows her doing other sports. */
+const IG_EVERYDAY = () => [...igRange('news-allgemein', 1, 9), ...igSet('lifestyle', 'ergebnis-jubel')];
+const IG_OTHER_SPORTS = () => igRange('news-allgemein', 10);
+/** A photo counts as fresh again once this many feed posts have gone out since it was last shown. */
+const IG_FRESH = 30;
 
 function newsSport(c: Card) {
   if (c.discipline) return String(c.discipline);
   const l = String(c.sport ?? '');
-  return /formula|grand prix|f1|motogp|nascar|indycar/i.test(l) ? 'motorsport'
-    : /tennis|atp|wta|open|wimbledon/i.test(l) ? 'tennis'
+  return /formula|grand prix|f1|motogp|nascar|indycar/i.test(l) ? 'motorsport'
+    : /tennis|atp|wta|open|wimbledon/i.test(l) ? 'tennis'
     : /nba|basketball|euroleague/i.test(l) ? 'basketball'
     : /ufc|mma|boxing/i.test(l) ? 'boxing'
     : /league|liga|serie a|bundesliga|ligue|cup|champions|football|soccer/i.test(l) ? 'football' : 'other';
 }
 
-/** Photos that fit the post, best first (time travel: the closest decade first). */
-function igChoices(c: Card): string[] {
+/**
+ * Photos that fit the post, in tiers: the best-fitting group first, wider groups
+ * after it. A wider group is only opened when everything before it was on the
+ * feed lately (see leastUsed), so the whole pool gets its turn.
+ */
+function igChoices(c: Card, seed = 1): string[][] {
   // Goals and results: neutral looks only (tense, surprised, evening) — no cheering, no side taken.
-  if (c.t === 'goal') return igSet(...(Number(c.min) >= 85 ? ['ergebnis-schock', 'ergebnis-knapp', 'ergebnis-neutral'] : ['ergebnis-neutral', 'ergebnis-knapp', 'ergebnis-abend']));
-  if (c.t === 'poll') return igSet('news-fussball', 'news-allgemein');
+  if (c.t === 'goal') return [igSet(...(Number(c.min) >= 85 ? ['ergebnis-schock', 'ergebnis-knapp'] : ['ergebnis-knapp', 'ergebnis-abend'])), igSet('news-fussball')];
+  if (c.t === 'poll') return [igSet('news-fussball'), IG_EVERYDAY()];
   if (c.t === 'history') {
     const y = Number(c.year) || 1986;
-    return [...ZEITREISE].sort((a, b) => Math.abs(a + 5 - y) - Math.abs(b + 5 - y)).map((d) => `zeitreise-${d}`);
+    return Object.keys(ZEITREISE).map(Number).sort((a, b) => Math.abs(a + 5 - y) - Math.abs(b + 5 - y)).map(zeitreise);
   }
   if (c.t === 'result') {
     const byTag: Record<string, string[]> = {
-      'Goal fest': ['ergebnis-schock', 'ergebnis-abend', 'ergebnis-neutral'], Goalless: ['ergebnis-enttaeuscht', 'ergebnis-knapp', 'ergebnis-neutral'],
-      'All square': ['ergebnis-neutral', 'ergebnis-knapp', 'ergebnis-abend'], 'Statement win': ['ergebnis-neutral', 'ergebnis-abend', 'ergebnis-schock'],
-      'Tight one': ['ergebnis-knapp', 'ergebnis-neutral', 'ergebnis-abend'], 'Job done': ['ergebnis-neutral', 'ergebnis-abend', 'ergebnis-knapp'],
+      'Goal fest': ['ergebnis-schock', 'ergebnis-abend'], Goalless: ['ergebnis-enttaeuscht', 'ergebnis-knapp'],
+      'All square': ['ergebnis-knapp', 'ergebnis-abend'], 'Statement win': ['ergebnis-abend', 'ergebnis-schock'],
+      'Tight one': ['ergebnis-knapp', 'ergebnis-abend'], 'Job done': ['ergebnis-abend'],
     };
-    return igSet(...(byTag[String(c.tag)] ?? ['ergebnis-neutral', 'ergebnis-knapp']));
+    return [igSet(...(byTag[String(c.tag)] ?? ['ergebnis-abend', 'ergebnis-knapp'])), igSet('ergebnis-abend', 'ergebnis-knapp', 'news-fussball'), igRange('news-allgemein', 1, 9)];
   }
   const bySport: Record<string, string[]> = {
-    football: ['news-fussball', 'news-allgemein'], tennis: ['news-tennis'], basketball: ['news-basketball'], nfl: ['news-basketball', 'news-allgemein'],
-    motorsport: ['news-f1'], boxing: ['news-kampfsport'], mma: ['news-kampfsport'],
+    football: ['news-fussball'], tennis: ['news-tennis'], basketball: ['news-basketball'], motorsport: ['news-f1'], boxing: ['news-kampfsport'], mma: ['news-kampfsport'],
   };
-  return igSet(...(bySport[newsSport(c)] ?? ['news-allgemein', 'lifestyle']));
+  const own = bySport[newsSport(c)];
+  // Every third news post shows her everyday life instead of the sport, so those photos get their turn too.
+  if (own && Math.abs(seed) % 3 === 0) return [IG_EVERYDAY(), igSet(...own), IG_OTHER_SPORTS()];
+  return own ? [igSet(...own), IG_EVERYDAY(), IG_OTHER_SPORTS()] : [[...IG_OTHER_SPORTS(), ...igRange('news-allgemein', 1, 9)], igSet('lifestyle', 'ergebnis-jubel')];
 }
 
-/** A fitting photo that wasn't on the feed lately (time travel: only the last two of its own). */
+/**
+ * The photo that was away from the feed the longest. `used` lists the photos
+ * of the latest posts, newest first. Tier by tier: take the longest-unseen
+ * photo of the tiers opened so far; if even that one was shown within the last
+ * IG_FRESH posts, open the next tier. Photos never shown win, starting at a
+ * place that differs per post.
+ */
+function leastUsed(tiers: string[][], used: (string | undefined)[], seed: number, skip?: string) {
+  const age = (n: string) => { const i = used.indexOf(n); return i < 0 ? Infinity : i; };
+  const pool: string[] = [];
+  let best: string | undefined;
+  for (const tier of tiers) {
+    for (const n of tier) if (n !== skip && !pool.includes(n)) pool.push(n);
+    if (!pool.length) continue;
+    const start = Math.abs(seed) % pool.length;
+    best = pool.map((_, i) => pool[(start + i) % pool.length]).reduce((a, b) => (age(b) > age(a) ? b : a));
+    if (age(best) >= IG_FRESH) return best;
+  }
+  return best ?? tiers[0]?.[0];
+}
+
+/** A fitting photo for Instagram/Facebook: the one that was on the feed longest ago. */
 async function pickIg(db: Db, c: Card, seed: number) {
-  const { data } = await db.from('social_posts').select('kind, card').eq('meta_status', 'posted')
-    .order('meta_posted_at', { ascending: false }).limit(12);
-  const rows = (data ?? []).filter((r) => c.t !== 'history' || r.kind === 'history').slice(0, c.t === 'history' ? 2 : 12);
-  const recent = new Set([...rows.map((r) => (r.card as Card | null)?.ig), c.xig]);
-  const list = igChoices(c);
-  const order = c.t === 'history' ? list : list.map((_, i) => list[(Math.abs(seed) + i) % list.length]);
-  return order.find((n) => !recent.has(n)) ?? order[0];
+  const { data } = await db.from('social_posts').select('card').eq('meta_status', 'posted')
+    .order('meta_posted_at', { ascending: false }).limit(300);
+  return leastUsed(igChoices(c, seed), (data ?? []).map((r) => (r.card as Card | null)?.ig), seed, c.xig as string | undefined);
 }
 
 /**
@@ -797,11 +830,8 @@ async function withXPhoto(db: Db, c: Card, key: string): Promise<Card> {
   for (const ch of key) seed = (seed * 31 + ch.charCodeAt(0)) | 0;
   if (Math.abs(seed) % 2) return c;
   const { data } = await db.from('social_posts').select('card').not('card', 'is', null).in('status', ['approved', 'posted'])
-    .order('created_at', { ascending: false }).limit(8);
-  const recent = new Set((data ?? []).map((r) => (r.card as Card | null)?.xig));
-  const list = igChoices(c);
-  const order = c.t === 'history' ? list : list.map((_, i) => list[(Math.abs(seed) + i) % list.length]);
-  const xig = order.find((n) => !recent.has(n)) ?? order[0];
+    .order('created_at', { ascending: false }).limit(300);
+  const xig = leastUsed(igChoices(c, seed >> 1), (data ?? []).map((r) => (r.card as Card | null)?.xig).filter(Boolean), seed);
   return xig ? { ...c, xig } : c;
 }
 
