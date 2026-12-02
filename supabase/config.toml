@@ -27,3 +27,8 @@ verify_jwt = false
 # the secret token Telegram returns with every update.
 [functions.telegram-bot]
 verify_jwt = false
+
+# Genius2Play calls this server to server with its own key
+# (Authorization: Bearer G2P_SERVER_KEY, checked in the function); no user JWT.
+[functions.g2p]
+verify_jwt = false

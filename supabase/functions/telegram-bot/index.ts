@@ -783,6 +783,28 @@ async function reply(db: Db, chat: Chat, turns: Turn[], picture: Picture | null 
   }
 }
 
+// ── Genius2Play link ─────────────────────────────────────────────────────────
+
+/** Redeems a one-time code from Genius2Play (function g2p): this chat gets that account's alerts. */
+async function redeemLink(db: Db, chatId: number, code: string): Promise<boolean> {
+  const { data: row } = await db.from('partner_link_codes').delete()
+    .eq('code', code).gt('expires_at', new Date().toISOString()).select('partner, user_ref').maybeSingle();
+  if (!row) return false; // unknown, used or expired
+  // One account per chat and one chat per account: the newest link wins.
+  await db.from('partner_telegram_links').delete().eq('partner', row.partner).eq('chat_id', chatId);
+  const { error } = await db.from('partner_telegram_links')
+    .upsert({ partner: row.partner, user_ref: row.user_ref, chat_id: chatId, linked_at: new Date().toISOString(), greeted: false, blocked: false });
+  if (error) console.error('telegram-bot link', error.message);
+  return !error;
+}
+
+/** True once per link: she has not yet told them that their alerts now come from her. */
+async function greetLink(db: Db, chatId: number): Promise<boolean> {
+  const { data } = await db.from('partner_telegram_links').update({ greeted: true })
+    .eq('chat_id', chatId).eq('greeted', false).select('user_ref');
+  return Boolean(data?.length);
+}
+
 // ── One update ───────────────────────────────────────────────────────────────
 
 // deno-lint-ignore no-explicit-any
@@ -827,6 +849,14 @@ async function handle(db: Db, update: any) {
     return;
   }
 
+  // A start link from Genius2Play ("/start g2p_<code>"): the chat now belongs to
+  // that account, whatever happens next (the 18+ question still comes first).
+  const startCode = command === '/start' ? (text.split(/\s+/)[1] ?? '').match(/^g2p_([A-Za-z0-9_-]{8,64})$/)?.[1] : undefined;
+  if (startCode) {
+    await saveChat(db, chat);
+    await redeemLink(db, chatId, startCode);
+  }
+
   // Adults only: nothing else happens before the person confirmed it.
   if (!chat.adult) {
     if (/18/.test(text) && !command) {
@@ -869,7 +899,10 @@ async function handle(db: Db, update: any) {
   }
 
   // /start and /help are answered by BETina herself, in the person's language.
-  const said = command === '/start'
+  const linked = command === '/start' && await greetLink(db, chatId);
+  const said = linked
+    ? '(They just connected this Telegram chat to their Genius2Play account and confirmed they are an adult. From now on the match alerts they chose on Genius2Play reach them here, from you. Tell them that in one short line, and that /stop mutes you. Then say hello like you would text someone new you are curious about and ask them something. No list of features.)'
+    : command === '/start'
     ? '(They just opened the chat with you on Telegram and confirmed they are an adult. Say hello like you would text someone new you are curious about — one or two short messages, and ask them something. No list of features.)'
     : command === '/help'
       ? '(They ask what you can do here. Tell them briefly, in your own style: chatting about anything, live scores and results, news, fixtures of any team, football stories, the prediction duel against you (they predict a score, you predict yours, points after the final whistle), goal alerts for their club, a hand with questions about GeniusBet, photos of you now and then; /stop if you should not text first, /reset starts a new chat, /forget deletes what you know about them, /app shows the BETina app.)'
