@@ -10,6 +10,23 @@ const BUTTON_HOST = /(^|\.)genius2play\.com$/i; // an alert button may only open
 const REF = /^[A-Za-z0-9_-]{1,64}$/;
 const IDEM = /^[A-Za-z0-9_.:-]{8,128}$/;
 
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const EVENT = /^[a-z][a-z0-9_]{1,40}$/;
+const EMAIL = /^[^\s@]{1,64}@[^\s@]{1,255}$/;
+const LANGS = ['en', 'de', 'es', 'pt', 'fr', 'it', 'ro', 'tr', 'hr'];
+// The shared ladder (same numbers as _shared/app-data.ts).
+const TIERS: [string, number][] = [['INITIATE', 0], ['THINKER', 1000], ['ANALYST', 3000], ['MASTERMIND', 8000], ['GENIUS', 20000]];
+
+/** Total, tier and what is missing to the next tier. */
+export function standing(xp: number) {
+  const i = Math.max(TIERS.filter(([, min]) => xp >= min).length - 1, 0);
+  const next = TIERS.at(i + 1) ?? null;
+  return { xp, tier: TIERS.at(i)![0], next_tier: next ? next[0] : null, to_next: next ? next[1] - xp : 0 };
+}
+
+export type Award = { status: 'awarded' | 'duplicate' | 'capped' | 'unknown_event' | 'unknown_user' | 'ref_required'; awarded?: number; xp?: number };
+export type Deleted = { id: number; user_id: string; external_id: string | null; deleted_at: string };
+
 export type Link = { chat_id: number; linked_at: string; blocked: boolean };
 export type ChatState = { adult: boolean; proactive: boolean };
 export type Button = { text: string; url: string };
@@ -30,6 +47,19 @@ export interface Store {
   markBlocked(userRef: string, chatId: number): Promise<void>;
   /** She should know what she texted when they answer. */
   remember(chatId: number, text: string): Promise<void>;
+
+  /** Books one rewarded action in the central ledger (SQL: partner_award_xp). */
+  awardXp(userId: string, event: string, ref: string): Promise<Award>;
+  /** XP total of a central account, null when there is none. */
+  getXp(userId: string): Promise<number | null>;
+  /** Notes that this partner knows the account (for the deletion feed). */
+  touchAccount(userId: string, externalId: string | null, imported: boolean): Promise<void>;
+  findUser(email: string): Promise<{ user_id: string | null; has_unverified: boolean }>;
+  /** Creates a central account with a verified email and no password; returns its id. */
+  createUser(email: string): Promise<string>;
+  /** Sets the name where the profile has none yet, and the language when one is given. */
+  fillProfile(userId: string, name: string | null, language: string | null): Promise<void>;
+  deletedAfter(afterId: number, limit: number): Promise<Deleted[]>;
 }
 
 export interface Deps {
@@ -105,10 +135,72 @@ export async function handleRequest(req: Request, deps: Deps): Promise<Response>
     });
   }
 
+  if (route === 'GET /xp') {
+    const userId = url.searchParams.get('user_id') ?? '';
+    if (!UUID.test(userId)) return fail(422, 'invalid_user_id');
+    const xp = await store.getXp(userId);
+    if (xp === null) return fail(404, 'unknown_user');
+    await store.touchAccount(userId, null, false);
+    return json(standing(xp));
+  }
+
+  if (route === 'GET /accounts/deleted') {
+    const after = Number(url.searchParams.get('after') ?? '0');
+    const limit = Math.min(Math.max(Number(url.searchParams.get('limit') ?? '100') || 100, 1), 500);
+    if (!Number.isSafeInteger(after) || after < 0) return fail(422, 'invalid_after');
+    const rows = await store.deletedAfter(after, limit);
+    return json({
+      deleted: rows.map((r) => ({ user_id: r.user_id, external_id: r.external_id, deleted_at: r.deleted_at })),
+      next_after: rows.at(-1)?.id ?? after,
+      more: rows.length === limit,
+    });
+  }
+
   if (req.method !== 'POST') return fail(404, 'not_found');
   // deno-lint-ignore no-explicit-any
   const body: any = await req.json().catch(() => null);
   if (!body || typeof body !== 'object') return fail(422, 'invalid_json');
+
+  if (path === '/xp/events') {
+    const userId = typeof body.user_id === 'string' ? body.user_id : '';
+    if (!UUID.test(userId)) return fail(422, 'invalid_user_id');
+    if (typeof body.event !== 'string' || !EVENT.test(body.event)) return fail(422, 'invalid_event');
+    const ref = body.ref === undefined || body.ref === null ? '' : String(body.ref);
+    if (ref.length > 120) return fail(422, 'invalid_ref');
+    const r = await store.awardXp(userId, body.event, ref);
+    if (r.status === 'unknown_user') return fail(404, 'unknown_user');
+    if (r.status === 'unknown_event') return fail(422, 'unknown_event');
+    if (r.status === 'ref_required') return fail(422, 'ref_required');
+    await store.touchAccount(userId, null, false);
+    return json({ status: r.status, awarded: r.awarded ?? 0, ...standing(r.xp ?? 0) });
+  }
+
+  if (path === '/accounts/import') {
+    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    if (!EMAIL.test(email)) return fail(422, 'invalid_email');
+    // Only addresses the partner has verified itself may be sent here.
+    if (body.email_verified !== true) return fail(422, 'email_not_verified');
+    const externalId = body.external_id === undefined || body.external_id === null ? null : String(body.external_id);
+    if (externalId !== null && !REF.test(externalId)) return fail(422, 'invalid_external_id');
+    const name = typeof body.name === 'string' ? body.name.replace(/[\r\n]+/g, ' ').trim().slice(0, 60) || null : null;
+    const lang = typeof body.language === 'string' ? body.language.slice(0, 2).toLowerCase() : '';
+    const language = LANGS.includes(lang) ? lang : null;
+
+    const found = await store.findUser(email);
+    let userId = found.user_id;
+    let created = false;
+    if (!userId) {
+      // The address is held by an account that never confirmed it: not ours to hand over.
+      if (found.has_unverified) return fail(409, 'email_taken_unverified');
+      userId = await store.createUser(email);
+      created = true;
+    }
+    // An existing account keeps the language its owner chose.
+    await store.fillProfile(userId, name, created ? language : null);
+    await store.touchAccount(userId, externalId, true);
+    return json({ user_id: userId, created });
+  }
+
   const userRef = typeof body.user_ref === 'string' ? body.user_ref : '';
   if (!REF.test(userRef)) return fail(422, 'invalid_user_ref');
 

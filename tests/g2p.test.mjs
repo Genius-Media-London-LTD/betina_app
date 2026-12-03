@@ -2,7 +2,7 @@
 // Run: node --test tests/g2p.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { handleRequest, SENDS_PER_DAY, tidy } from '../supabase/functions/g2p/core.ts';
+import { handleRequest, SENDS_PER_DAY, standing, tidy } from '../supabase/functions/g2p/core.ts';
 
 const KEY = 'k'.repeat(40);
 
@@ -32,7 +32,25 @@ function world() {
     },
     async markBlocked(userRef, chatId) { w.links.get(userRef).blocked = true; w.chats.get(chatId).proactive = false; },
     async remember(chatId, text) { w.remembered.push({ chatId, text }); },
+    // Stands in for the SQL function partner_award_xp: one value, repeat = duplicate.
+    async awardXp(userId, event, ref) {
+      if (!w.xp.has(userId)) return { status: 'unknown_user' };
+      if (event !== 'team_followed') return { status: 'unknown_event' };
+      if (!ref) return { status: 'ref_required' };
+      const key = `${userId}|${event}|${ref}`;
+      if (w.ledger.has(key)) return { status: 'duplicate', awarded: 0, xp: w.xp.get(userId) };
+      w.ledger.add(key);
+      w.xp.set(userId, w.xp.get(userId) + 3);
+      return { status: 'awarded', awarded: 3, xp: w.xp.get(userId) };
+    },
+    async getXp(userId) { return w.xp.get(userId) ?? null; },
+    async touchAccount(userId, externalId, imported) { w.accounts.set(userId, { externalId: externalId ?? w.accounts.get(userId)?.externalId ?? null, imported }); },
+    async findUser(email) { return { user_id: w.emails.get(email) ?? null, has_unverified: w.unverified.has(email) }; },
+    async createUser(email) { const id = `00000000-0000-4000-8000-${String(w.emails.size + 1).padStart(12, '0')}`; w.emails.set(email, id); w.xp.set(id, 100); return id; },
+    async fillProfile(userId, name, language) { w.profiles.set(userId, { name, language }); },
+    async deletedAfter(afterId, limit) { return w.deletions.filter((d) => d.id > afterId).slice(0, limit); },
   };
+  Object.assign(w, { xp: new Map(), ledger: new Set(), accounts: new Map(), emails: new Map(), unverified: new Set(), profiles: new Map(), deletions: [] });
   let n = 0;
   w.deps = {
     key: KEY, bot: 'GeniusBETina_bot', store: w.store, now: () => w.clock, randomCode: () => `code${String(++n).padStart(6, '0')}`,
@@ -159,4 +177,78 @@ test('unknown routes and the dash rule', async () => {
   assert.equal((await w.call('POST', '/telegram/other', { body: { user_ref: 'u1' } })).status, 404);
   assert.equal((await w.call('PUT', '/telegram/send')).status, 404);
   assert.equal(tidy('a — b'), 'a, b');
+});
+
+const U1 = '11111111-1111-4111-8111-111111111111';
+
+test('standing: tier and distance to the next one', () => {
+  assert.deepEqual(standing(0), { xp: 0, tier: 'INITIATE', next_tier: 'THINKER', to_next: 1000 });
+  assert.deepEqual(standing(999), { xp: 999, tier: 'INITIATE', next_tier: 'THINKER', to_next: 1 });
+  assert.deepEqual(standing(1000), { xp: 1000, tier: 'THINKER', next_tier: 'ANALYST', to_next: 2000 });
+  assert.deepEqual(standing(25000), { xp: 25000, tier: 'GENIUS', next_tier: null, to_next: 0 });
+});
+
+test('xp: an event is booked once and answers with the standing', async () => {
+  const w = world();
+  w.xp.set(U1, 998);
+  const a = await w.call('POST', '/xp/events', { body: { user_id: U1, event: 'team_followed', ref: 'team-42' } });
+  assert.deepEqual([a.status, a.body], [200, { status: 'awarded', awarded: 3, xp: 1001, tier: 'THINKER', next_tier: 'ANALYST', to_next: 1999 }]);
+  const b = await w.call('POST', '/xp/events', { body: { user_id: U1, event: 'team_followed', ref: 'team-42' } });
+  assert.deepEqual([b.body.status, b.body.awarded, b.body.xp], ['duplicate', 0, 1001]);
+  assert.deepEqual((await w.call('GET', `/xp?user_id=${U1}`)).body, { xp: 1001, tier: 'THINKER', next_tier: 'ANALYST', to_next: 1999 });
+  assert.equal(w.accounts.has(U1), true); // now part of the deletion feed
+});
+
+test('xp: what is refused', async () => {
+  const w = world();
+  w.xp.set(U1, 0);
+  const post = (body) => w.call('POST', '/xp/events', { body });
+  assert.equal((await post({ user_id: 'not-a-uuid', event: 'team_followed', ref: 'x' })).body.error, 'invalid_user_id');
+  assert.equal((await post({ user_id: U1, event: 'Bad Event', ref: 'x' })).body.error, 'invalid_event');
+  assert.equal((await post({ user_id: U1, event: 'made_up', ref: 'x' })).body.error, 'unknown_event');
+  assert.equal((await post({ user_id: U1, event: 'team_followed' })).body.error, 'ref_required');
+  const none = await post({ user_id: '22222222-2222-4222-8222-222222222222', event: 'team_followed', ref: 'x' });
+  assert.deepEqual([none.status, none.body.error], [404, 'unknown_user']);
+  assert.equal((await w.call('GET', '/xp?user_id=22222222-2222-4222-8222-222222222222')).status, 404);
+  assert.equal((await w.call('POST', '/xp/events', { body: { user_id: U1, event: 'team_followed', ref: 'x' }, key: null })).status, 401);
+});
+
+test('accounts: import links a verified address or creates the account', async () => {
+  const w = world();
+  w.emails.set('ana@example.com', U1); w.xp.set(U1, 500);
+  const linked = await w.call('POST', '/accounts/import', { body: { email: ' Ana@Example.com ', email_verified: true, external_id: 'cuid_1', name: 'Ana', language: 'es' } });
+  assert.deepEqual([linked.status, linked.body], [200, { user_id: U1, created: false }]);
+  assert.deepEqual(w.profiles.get(U1), { name: 'Ana', language: null }); // the language she chose stays
+  assert.deepEqual(w.accounts.get(U1), { externalId: 'cuid_1', imported: true });
+  const made = await w.call('POST', '/accounts/import', { body: { email: 'ben@example.com', email_verified: true, external_id: 'cuid_2', language: 'fr-CD' } });
+  assert.equal(made.body.created, true);
+  assert.deepEqual(w.profiles.get(made.body.user_id), { name: null, language: 'fr' });
+  const again = await w.call('POST', '/accounts/import', { body: { email: 'ben@example.com', email_verified: true, external_id: 'cuid_2' } });
+  assert.deepEqual(again.body, { user_id: made.body.user_id, created: false });
+});
+
+test('accounts: import refuses unverified and taken addresses', async () => {
+  const w = world();
+  const post = (body) => w.call('POST', '/accounts/import', { body });
+  assert.equal((await post({ email: 'nope', email_verified: true })).body.error, 'invalid_email');
+  assert.equal((await post({ email: 'a@example.com' })).body.error, 'email_not_verified');
+  assert.equal((await post({ email: 'a@example.com', email_verified: 'true' })).body.error, 'email_not_verified');
+  assert.equal((await post({ email: 'a@example.com', email_verified: true, external_id: 'bad id' })).body.error, 'invalid_external_id');
+  w.unverified.add('held@example.com');
+  const held = await post({ email: 'held@example.com', email_verified: true });
+  assert.deepEqual([held.status, held.body.error], [409, 'email_taken_unverified']);
+  assert.equal(w.emails.size, 0);
+});
+
+test('accounts: deletion feed pages by cursor', async () => {
+  const w = world();
+  w.deletions = [1, 2, 3].map((id) => ({ id, user_id: U1, external_id: `old${id}`, deleted_at: '2026-12-03T10:00:00Z' }));
+  const a = await w.call('GET', '/accounts/deleted?after=0&limit=2');
+  assert.deepEqual([a.body.deleted.length, a.body.next_after, a.body.more], [2, 2, true]);
+  assert.deepEqual(Object.keys(a.body.deleted[0]), ['user_id', 'external_id', 'deleted_at']);
+  const b = await w.call('GET', '/accounts/deleted?after=2&limit=2');
+  assert.deepEqual([b.body.deleted.length, b.body.next_after, b.body.more], [1, 3, false]);
+  const c = await w.call('GET', '/accounts/deleted?after=3');
+  assert.deepEqual(c.body, { deleted: [], next_after: 3, more: false });
+  assert.equal((await w.call('GET', '/accounts/deleted?after=-1')).status, 422);
 });

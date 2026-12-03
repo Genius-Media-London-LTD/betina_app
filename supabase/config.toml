@@ -32,3 +32,8 @@ verify_jwt = false
 # (Authorization: Bearer G2P_SERVER_KEY, checked in the function); no user JWT.
 [functions.g2p]
 verify_jwt = false
+
+# Ask BETina on genius2play.com: visitors have no session, signed-in people send
+# their own token; the function checks it itself and limits by origin and day.
+[functions.ask]
+verify_jwt = false

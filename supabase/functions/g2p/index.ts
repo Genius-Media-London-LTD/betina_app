@@ -12,6 +12,20 @@
 //          → { delivered: true }  |  404 not_linked · 409 age_not_confirmed | muted
 //            · 410 blocked · 422 invalid_… · 429 daily_limit · 502 telegram_error
 //
+//   POST   /g2p/xp/events            { user_id, event, ref? }
+//          → { status: awarded | duplicate | capped, awarded, xp, tier, next_tier, to_next }
+//          values and caps: table partner_xp_values; a repeat is answered, not counted
+//   GET    /g2p/xp?user_id=…         → { xp, tier, next_tier, to_next }
+//   POST   /g2p/accounts/import      { email, email_verified: true, external_id?, name?, language? }
+//          → { user_id, created }    links to the central account with that
+//          verified address or creates one (no password; the next email code signs them in)
+//   GET    /g2p/accounts/deleted?after=<cursor>&limit=…
+//          → { deleted: [{ user_id, external_id, deleted_at }], next_after, more }
+//          central accounts that were deleted; Genius2Play removes its rows.
+//          Deleting from Genius2Play itself goes through the function
+//          delete-account with the person's own session, not through this key.
+//
+// user_id is the central user id (the `sub` of the session token).
 // Every call: Authorization: Bearer <G2P_SERVER_KEY>. The key is issued by
 // Dejan and lives only in the two secret stores. user_ref is the Genius2Play
 // user id today and the central user id once the accounts are merged.
@@ -89,6 +103,44 @@ const store: Store = {
     const { data } = await db.from('telegram_chats').select('history').eq('chat_id', chatId).maybeSingle();
     const history = [...(Array.isArray(data?.history) ? data.history : []), { role: 'assistant', content: text }].slice(-HISTORY_TURNS);
     await db.from('telegram_chats').update({ history }).eq('chat_id', chatId);
+  },
+
+  async awardXp(userId, event, ref) {
+    return must(await db.rpc('partner_award_xp', { p_partner: PARTNER, p_user: userId, p_event: event, p_ref: ref }));
+  },
+  async getXp(userId) {
+    const row = must(await db.from('profiles').select('xp_points').eq('id', userId).maybeSingle());
+    return row ? Number(row.xp_points ?? 0) : null;
+  },
+  async touchAccount(userId, externalId, imported) {
+    const row = must(await db.from('partner_accounts').select('external_id, imported').eq('partner', PARTNER).eq('user_id', userId).maybeSingle());
+    if (!row) {
+      const { error } = await db.from('partner_accounts').insert({ partner: PARTNER, user_id: userId, external_id: externalId, imported });
+      if (error && error.code !== '23505') throw new Error(error.message);
+    } else if ((externalId && externalId !== row.external_id) || (imported && !row.imported)) {
+      must(await db.from('partner_accounts').update({ external_id: externalId ?? row.external_id, imported: imported || row.imported })
+        .eq('partner', PARTNER).eq('user_id', userId));
+    }
+  },
+  async findUser(email) {
+    return must(await db.rpc('partner_find_user', { p_email: email }));
+  },
+  async createUser(email) {
+    const { data, error } = await db.auth.admin.createUser({ email, email_confirm: true, user_metadata: { source: 'genius2play' } });
+    if (error || !data.user) throw new Error(error?.message ?? 'createUser failed');
+    return data.user.id;
+  },
+  async fillProfile(userId, name, language) {
+    const row = must(await db.from('profiles').select('name, language').eq('id', userId).maybeSingle());
+    if (!row) return;
+    const patch: Record<string, string> = {};
+    if (name && !row.name) patch.name = name;
+    if (language) patch.language = language;
+    if (Object.keys(patch).length) must(await db.from('profiles').update(patch).eq('id', userId));
+  },
+  async deletedAfter(afterId, limit) {
+    return must(await db.from('partner_deletions').select('id, user_id, external_id, deleted_at')
+      .eq('partner', PARTNER).gt('id', afterId).order('id').limit(limit)) ?? [];
   },
 };
 
