@@ -243,8 +243,17 @@ const PORTRAIT = {
     pfoot('MORE STORIES IN THE')),
 };
 
+// Greeting cards for single days (assets/betina-gruss/<yyyy-mm-dd>.jpg, 1080×1350,
+// lettering already in the picture). X and Instagram get the same picture.
+const GREETINGS = new Set(readdirSync(asset('betina-gruss')).filter((f) => f.endsWith('.jpg')).map((f) => f.slice(0, -4)));
+export const greetings = () => [...GREETINGS];
+
 /** format: 'wide' (1200×675, X) or 'portrait' (1080×1350, Instagram/Facebook). */
 export async function renderCard(card, format = 'wide') {
+  if (card?.t === 'greeting') {
+    if (!GREETINGS.has(card.day)) throw Object.assign(new Error('unknown card'), { status: 404 });
+    return sharp(readFileSync(asset(`betina-gruss/${card.day}.jpg`))).png().toBuffer();
+  }
   const portrait = format === 'portrait';
   const build = (portrait ? PORTRAIT : KINDS)[card?.t];
   if (!build) throw Object.assign(new Error('unknown card'), { status: 404 });

@@ -74,7 +74,7 @@ type Incident = {
   h: Team; a: Team; g: [number | null, number | null]; league: { id: number; name: string; country: string; round?: string };
 };
 /** What the post's image card shows — see server/api/src/card.js. */
-type Card = Record<string, string | number | boolean | null | undefined> & { t: 'goal' | 'result' | 'poll' | 'history' | 'news'; mood: string };
+type Card = Record<string, string | number | boolean | null | undefined> & { t: 'goal' | 'result' | 'poll' | 'history' | 'news' | 'greeting'; mood: string };
 type Draft = {
   kind: SocialKind; text: string; dedupe_key: string; context: string; card?: Card;
   poll?: string[]; reply_to?: string; reply_author?: string; reply_text?: string; expires_at?: string;
@@ -518,6 +518,30 @@ async function history(db: Db, s: Settings, v: ReturnType<typeof vienna>) {
   else await pass(db, 'history', key, context, why);
 }
 
+// ── Greetings on single days ─────────────────────────────────────────────────
+// Fixed text and a finished picture (server/api/assets/betina-gruss/<date>.jpg),
+// nothing written by the model. Stored as kind 'history' because the kinds are
+// a fixed list in the database; the card type tells them apart.
+const GREETINGS: Record<string, { hour: number; text: string }> = {
+  '2026-12-24': { hour: 9, text: 'Merry Christmas Eve, everyone 🎄 The tree is up, my phone is on silent, and the only line-up I care about tonight is the one at the dinner table. Enjoy your people.' },
+  '2026-12-25': { hour: 9, text: 'Merry Christmas from me to you 🎁 Whatever is under your tree, I hope there is a ball somewhere near it. Eat well, hug your family, and keep a seat free for the next match.' },
+  '2026-12-26': { hour: 10, text: 'Happy Boxing Day ⚽ Leftovers packed, hat on, football all afternoon. This is my favourite day of the whole season. Where are you watching from?' },
+  '2026-12-31': { hour: 17, text: 'Last day of 2026 ✨ Thank you for every goal we shouted at together this year. Dress up, look after each other, and I will see you in 2027.' },
+  '2027-01-01': { hour: 0, text: 'Happy New Year 🎆 New year, same love for the game. Here is to late winners, big nights and all of us watching them together in 2027.' },
+};
+
+async function greeting(db: Db, s: Settings, v: ReturnType<typeof vienna>) {
+  const g = GREETINGS[v.date];
+  if (!g || v.hour < g.hour) return;
+  const key = `greeting:${v.date}`;
+  if (await exists(db, key)) return;
+  await save(db, s, {
+    kind: 'history', text: g.text, dedupe_key: key, context: `Greeting · ${v.date}`,
+    card: { t: 'greeting', mood: 'zwinkern', day: v.date },
+    expires_at: new Date(Date.parse(`${v.date}T23:59:00Z`) - v.offset * 60_000).toISOString(),
+  });
+}
+
 // ── X API (OAuth 1.0a, user context of BETina's account) ────────────────────
 // Pasted keys sometimes bring spaces or quotes along.
 const env = (k: string) => (Deno.env.get(k) ?? '').trim().replace(/^["']|["']$/g, '');
@@ -741,14 +765,28 @@ function withCta(caption: string, cta: string) {
 const IG_SETS: Record<string, number> = {
   'news-fussball': 15, 'news-f1': 7, 'news-tennis': 9, 'news-basketball': 6, 'news-kampfsport': 7, 'news-allgemein': 23,
   'ergebnis-jubel': 4, 'ergebnis-schock': 5, 'ergebnis-knapp': 5, 'ergebnis-enttaeuscht': 4, 'ergebnis-abend': 5, lifestyle: 21,
+  'saison-weihnachten': 10, 'saison-winter': 12, 'saison-silvester': 8,
 };
+/**
+ * Seasonal photos (series 7, 2026-12-23). `first` = the set that goes before
+ * everything else on these days; `winter` = warm-clothes photos are part of the
+ * everyday rotation. Christmas and New Year photos never show outside their days.
+ */
+function season(v = vienna()) {
+  const md = v.date.slice(5);
+  const first = md >= '12-20' && md <= '12-27' ? 'saison-weihnachten'
+    : md >= '12-28' && md <= '12-30' ? 'saison-winter'
+    : md === '12-31' || md <= '01-02' ? 'saison-silvester'
+    : md <= '01-10' ? 'saison-winter' : null;
+  return { first, winter: md >= '12-28' || md <= '02-28' };
+}
 /** Time-travel photos per decade: zeitreise-<decade>, zeitreise-<decade>-2, … */
 const ZEITREISE: Record<number, number> = { 1930: 4, 1950: 4, 1960: 4, 1970: 3, 1980: 3, 1990: 3, 2000: 3, 2010: 3 };
 const igSet = (...names: string[]) => names.flatMap((n) => Array.from({ length: IG_SETS[n] ?? 0 }, (_, i) => `${n}-${i + 1}`));
 const igRange = (n: string, from: number, to = IG_SETS[n] ?? 0) => igSet(n).slice(from - 1, to);
 const zeitreise = (d: number) => Array.from({ length: ZEITREISE[d] ?? 0 }, (_, i) => (i ? `zeitreise-${d}-${i + 1}` : `zeitreise-${d}`));
 /** news-allgemein 1–9 are everyday scenes (desk, train, kitchen …), the rest shows her doing other sports. */
-const IG_EVERYDAY = () => [...igRange('news-allgemein', 1, 9), ...igSet('lifestyle', 'ergebnis-jubel')];
+const IG_EVERYDAY = () => [...igRange('news-allgemein', 1, 9), ...igSet('lifestyle', 'ergebnis-jubel'), ...(season().winter ? igSet('saison-winter') : [])];
 const IG_OTHER_SPORTS = () => igRange('news-allgemein', 10);
 /** A photo counts as fresh again once this many feed posts have gone out since it was last shown. */
 const IG_FRESH = 30;
@@ -769,6 +807,13 @@ function newsSport(c: Card) {
  * feed lately (see leastUsed), so the whole pool gets its turn.
  */
 function igChoices(c: Card, seed = 1): string[][] {
+  const tiers = igBaseChoices(c, seed);
+  // Polls and news wear the season first; scores and time travel keep their own looks.
+  const first = c.t === 'poll' || c.t === 'news' ? season().first : null;
+  return first ? [igSet(first), ...tiers] : tiers;
+}
+
+function igBaseChoices(c: Card, seed = 1): string[][] {
   // Goals and results: neutral looks only (tense, surprised, evening) — no cheering, no side taken.
   if (c.t === 'goal') return [igSet(...(Number(c.min) >= 85 ? ['ergebnis-schock', 'ergebnis-knapp'] : ['ergebnis-knapp', 'ergebnis-abend'])), igSet('news-fussball')];
   if (c.t === 'poll') return [igSet('news-fussball'), IG_EVERYDAY()];
@@ -828,7 +873,10 @@ async function pickIg(db: Db, c: Card, seed: number) {
 async function withXPhoto(db: Db, c: Card, key: string): Promise<Card> {
   let seed = 0;
   for (const ch of key) seed = (seed * 31 + ch.charCodeAt(0)) | 0;
-  if (Math.abs(seed) % 2) return c;
+  if (c.t === 'greeting') return c; // the greeting picture is the whole card
+  // In a season every poll and news post shows the seasonal portrait photo.
+  const seasonal = (c.t === 'poll' || c.t === 'news') && !!season().first;
+  if (Math.abs(seed) % 2 && !seasonal) return c;
   const { data } = await db.from('social_posts').select('card').not('card', 'is', null).in('status', ['approved', 'posted'])
     .order('created_at', { ascending: false }).limit(300);
   const xig = leastUsed(igChoices(c, seed >> 1), (data ?? []).map((r) => (r.card as Card | null)?.xig).filter(Boolean), seed);
@@ -1161,6 +1209,7 @@ Deno.serve(async () => {
   await step('live', () => live(db, now, v));
   await step('news', () => news(db, now, v));
   await step('history', () => history(db, s, v));
+  await step('greeting', () => greeting(db, s, v));
   await step('shorten', () => shortenDrafts(db, s));
   let posted = 0;
   if (ready) {
